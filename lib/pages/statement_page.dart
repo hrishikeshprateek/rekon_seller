@@ -16,6 +16,8 @@ import '../auth_service.dart';
 import '../models/account_model.dart';
 import '../models/ledger_entry_model.dart';
 import '../services/account_selection_service.dart';
+import '../services/date_range_service.dart';
+import '../models/date_range_model.dart';
 import 'select_account_page.dart';
 import 'outstanding_details_page.dart';
 import 'transaction_detail_page.dart';
@@ -36,6 +38,9 @@ class _StatementPageState extends State<StatementPage> {
 
   // Default filter is 'All'
   String _selectedFilter = 'All';
+  // Date presets from GetDateRange. Empty until loaded, and stays empty if
+  // the call fails — _applyQuickFilter then falls back to local windows.
+  List<DateRangeOption> _ranges = const [];
 
   // Data
   double _openingBalance = 0;
@@ -60,6 +65,11 @@ class _StatementPageState extends State<StatementPage> {
   // FAB State
   bool _fabExpanded = false;
 
+  // Firms from GetFirmList, loaded once an account is selected. The picked
+  // firm's Code is sent to GetAccountLedger as lFirmCode.
+  List<_Firm> _firms = [];
+  String? _selectedFirmCode;
+
   @override
   void initState() {
     super.initState();
@@ -70,6 +80,7 @@ class _StatementPageState extends State<StatementPage> {
     _toDate = null;
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadDateRanges();
       // Get account from service (set by SelectAccountPage)
       final accountService = Provider.of<AccountSelectionService>(context, listen: false);
       if (accountService.hasSelectedAccount) {
@@ -77,6 +88,7 @@ class _StatementPageState extends State<StatementPage> {
           _selectedAccount = accountService.selectedAccount;
         });
         _fetchLedger(reset: true);
+        _loadFirms();
       } else {
         // No account selected, show account picker
         _pickAccount();
@@ -113,6 +125,58 @@ class _StatementPageState extends State<StatementPage> {
       _txnSearchText = '';
       _isSearching = false;
     }
+
+  }
+
+  /// Pulls the date presets from the backend so the windows match the back
+  /// office. Silent on failure: _ranges stays empty and the local windows below
+  /// are used instead.
+  Future<void> _loadDateRanges() async {
+    final auth = Provider.of<AuthService>(context, listen: false);
+    final ranges = await DateRangeService.instance.load(
+      packageName: auth.packageNameHeader,
+      authHeader: auth.getAuthHeader(),
+    );
+    if (!mounted || ranges.isEmpty) return;
+    setState(() => _ranges = ranges);
+  }
+
+  /// The server's window for [name], or null when it did not send one.
+  DateRangeOption? _serverRange(String name) {
+    for (final r in _ranges) {
+      if (r.name.toLowerCase() == name.toLowerCase()) return r;
+    }
+    return null;
+  }
+
+  /// Names for the dropdown: "All" first, then whatever the server sent.
+  /// Falls back to the old hardcoded list before the presets arrive.
+  List<String> get _filterNames {
+    final names = <String>[
+      DateRangeOption.allName,
+      if (_ranges.isNotEmpty)
+        ..._ranges.map((r) => r.name)
+      else ...[
+        'Today',
+        'This Week',
+        'This Month',
+        'This Year',
+        'Custom',
+      ],
+    ];
+    // DropdownButton asserts on duplicate values, so a preset named "All"
+    // coming back from the server must not collide with the local one.
+    final seen = <String>{};
+    return names.where((n) => n.isNotEmpty && seen.add(n.toLowerCase())).toList();
+  }
+
+  /// True when picking [name] should open the date pickers rather than fire a
+  /// query. Driven by the server sending empty dates; the literal name is only
+  /// the fallback for before the presets have loaded.
+  bool _needsManualDates(String name) {
+    final server = _serverRange(name);
+    if (server != null) return server.needsManualDates;
+    return name.toLowerCase() == 'custom';
   }
 
   void _applyQuickFilter(String? type) {
@@ -129,7 +193,7 @@ class _StatementPageState extends State<StatementPage> {
       return;
     }
 
-    if (type == 'Custom') {
+    if (_needsManualDates(type)) {
       setState(() {
         _selectedFilter = type;
         if (_fromDate == null) _fromDate = DateTime.now().subtract(const Duration(days: 30));
@@ -138,10 +202,25 @@ class _StatementPageState extends State<StatementPage> {
       return;
     }
 
+    // Prefer the backend's window so the app and the back office agree on what
+    // "This Month" means. GetDateRange returns calendar periods (week = Mon-Sun,
+    // month = 1st to last, year = financial year from 1 April).
+    final server = _serverRange(type);
+    if (server != null && !server.needsManualDates) {
+      setState(() {
+        _selectedFilter = type;
+        _fromDate = server.fromDate;
+        _toDate = server.tillDate;
+      });
+      debugPrint('Filter: $type (server), From: ${server.fromDate}, To: ${server.tillDate}');
+      _fetchLedger(reset: true);
+      return;
+    }
+
+    // Fallback only, for when GetDateRange could not be reached. These are
+    // ROLLING windows and do not match the server's calendar ones.
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-
-    // Rolling windows: Today = last 1 day, This Week = last 7 days, This Month = last 30 days, This Year = last 365 days
     Duration range;
     switch (type) {
       case 'Today':
@@ -191,7 +270,85 @@ class _StatementPageState extends State<StatementPage> {
         _txnSearchText = '';
         _isSearching = false;
       });
+      _loadFirms();
       await _fetchLedger(reset: true);
+    }
+  }
+
+  /// The login's primary store firm — the lFirmCode used until GetFirmList
+  /// has loaded (or if it fails).
+  String _primaryStoreFirmCode(AuthService auth) {
+    try {
+      final stores = auth.currentUser?.stores ?? [];
+      final primary = stores.firstWhere((s) => s.primary,
+          orElse: () => stores.isNotEmpty ? stores.first : (throw 'no_store'));
+      return primary.firmCode;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  String _firmCodeForLedger(AuthService auth) =>
+      _selectedFirmCode ?? _primaryStoreFirmCode(auth);
+
+  _Firm? get _selectedFirm {
+    for (final f in _firms) {
+      if (f.code == _selectedFirmCode) return f;
+    }
+    return null;
+  }
+
+  /// Runs once an account is selected: fills the firm row under the app bar
+  /// from GetFirmList. Keeps the current firm if still listed, otherwise picks
+  /// the primary store's firm (or the first one). Refetches the ledger only if
+  /// that changes the firm being sent.
+  Future<void> _loadFirms() async {
+    try {
+      final auth = Provider.of<AuthService>(context, listen: false);
+      final response = await auth.getDioClient().post(
+        '/GetFirmList',
+        data: {
+          'lLicNo': auth.currentUser?.licenseNumber ?? '',
+          'lPageNo': 1,
+          'lSize': 100,
+          'lSearchFieldValue': '',
+          'lExecuteTotalRows': false,
+        },
+        options: Options(headers: {
+          'Content-Type': 'application/json',
+          'package_name': auth.packageNameHeader,
+          if (auth.getAuthHeader() != null) 'Authorization': auth.getAuthHeader(),
+        }),
+      );
+
+      final raw = response.data;
+      final Map<String, dynamic> data = raw is Map<String, dynamic>
+          ? raw
+          : jsonDecode(raw.toString().replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '').trim()) as Map<String, dynamic>;
+      final list = data['data'] is List ? data['data'] as List : const [];
+      final firms = list
+          .whereType<Map>()
+          .map(_Firm.fromJson)
+          .where((f) => f.code.isNotEmpty)
+          .toList();
+      if (!mounted) return;
+
+      final before = _firmCodeForLedger(auth);
+      String? pick = _selectedFirmCode;
+      if (pick == null || !firms.any((f) => f.code == pick)) {
+        final primary = _primaryStoreFirmCode(auth);
+        pick = firms.any((f) => f.code == primary)
+            ? primary
+            : (firms.isNotEmpty ? firms.first.code : null);
+      }
+      setState(() {
+        _firms = firms;
+        _selectedFirmCode = pick;
+      });
+      debugPrint('[GetFirmList] ${firms.length} firm(s), selected: $pick');
+      if (_firmCodeForLedger(auth) != before) _fetchLedger(reset: true);
+    } catch (e) {
+      debugPrint('[GetFirmList] error: $e');
     }
   }
 
@@ -257,15 +414,7 @@ class _StatementPageState extends State<StatementPage> {
       final auth = Provider.of<AuthService>(context, listen: false);
       final dio = auth.getDioClient();
 
-      String firmCode = '';
-      try {
-        final stores = auth.currentUser?.stores ?? [];
-        final primary = stores.firstWhere((s) => s.primary,
-            orElse: () => stores.isNotEmpty ? stores.first : (throw 'no_store'));
-        firmCode = primary.firmCode;
-      } catch (_) {
-        firmCode = '';
-      }
+      final firmCode = _firmCodeForLedger(auth);
 
       final df = DateFormat('yyyy-MM-dd');
       // Send selected dates as-is (no +1 day) to match backend custom/date picker behavior
@@ -303,6 +452,7 @@ class _StatementPageState extends State<StatementPage> {
       );
 
       String raw = response.data?.toString() ?? '';
+      debugPrint('[GetAccountLedger] response (HTTP ${response.statusCode}, ${response.data.runtimeType}): ${raw.length > 4000 ? raw.substring(0, 4000) : raw}');
       String clean = raw.replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '').trim();
       Map<String, dynamic> data;
       try {
@@ -310,7 +460,8 @@ class _StatementPageState extends State<StatementPage> {
         data = decoded is Map<String, dynamic>
             ? decoded
             : {'Message': decoded.toString()};
-      } catch (_) {
+      } catch (e) {
+        debugPrint('[GetAccountLedger] JSON parse failed: $e');
         data = {'Message': clean};
       }
 
@@ -366,14 +517,7 @@ class _StatementPageState extends State<StatementPage> {
   Future<void> _downloadAndSharePdf({required Account acc, bool preferWhatsapp = false}) async {
     final auth = Provider.of<AuthService>(context, listen: false);
     final dio = auth.getDioClient();
-    String firmCode = '';
-    try {
-      final stores = auth.currentUser?.stores ?? [];
-      final primary = stores.firstWhere((s) => s.primary, orElse: () => stores.isNotEmpty ? stores.first : (throw 'no_store'));
-      firmCode = primary.firmCode;
-    } catch (_) {
-      firmCode = '';
-    }
+    final firmCode = _firmCodeForLedger(auth);
 
     // Mirror the selected range from the ledger list so the PDF covers the same
     // period the user is looking at (empty = full ledger, same as the list call).
@@ -583,6 +727,67 @@ class _StatementPageState extends State<StatementPage> {
 
   // --- FILTER BAR (with ALL button) ---
 
+  /// Firm row under the app bar: just the name when there is one firm, a
+  /// dropdown when there are several. Picking one refetches the ledger with
+  /// that firm's Code as lFirmCode.
+  Widget _buildFirmSelector(ColorScheme cs) {
+    final decoration = BoxDecoration(
+      color: cs.surfaceContainerHighest.withValues(alpha: 0.3),
+      borderRadius: BorderRadius.circular(8),
+    );
+    const nameStyle = TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Colors.black87);
+    final icon = Icon(Icons.business, size: 18, color: cs.primary);
+
+    if (_firms.length == 1) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: decoration,
+        child: Row(
+          children: [
+            icon,
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(_firms.first.name, style: nameStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.only(left: 12, right: 8),
+      decoration: decoration,
+      child: Row(
+        children: [
+          icon,
+          const SizedBox(width: 8),
+          Expanded(
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                value: _selectedFirmCode,
+                isExpanded: true,
+                style: nameStyle,
+                icon: Icon(Icons.keyboard_arrow_down, size: 18, color: Colors.grey[600]),
+                items: _firms
+                    .map((f) => DropdownMenuItem<String>(
+                          value: f.code,
+                          child: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ))
+                    .toList(),
+                onChanged: (code) {
+                  if (code == null || code == _selectedFirmCode) return;
+                  _clearSearch();
+                  setState(() => _selectedFirmCode = code);
+                  _fetchLedger(reset: true);
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildFilterBar(ColorScheme cs) {
     final bool isAllSelected = _selectedFilter == 'All';
 
@@ -592,42 +797,14 @@ class _StatementPageState extends State<StatementPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Row 1: Account Selector
-          InkWell(
-            onTap: _pickAccount,
-            borderRadius: BorderRadius.circular(8),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerHighest.withValues(alpha: 0.3),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                children: [
-                  Icon(Icons.person, size: 18, color: cs.primary),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      _selectedAccount?.name ?? 'Select Account',
-                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
-                      maxLines: 1, overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (_selectedAccount != null) ...[
-                    const SizedBox(width: 8),
-                    Text('${_selectedAccount!.phone ?? ""}', style: TextStyle(fontSize: 11, color: Colors.grey[600])),
-                  ],
-                  const SizedBox(width: 8),
-                  Icon(Icons.keyboard_arrow_down, size: 18, color: Colors.grey[600]),
-                ],
-              ),
-            ),
-          ),
+          // Row 0: Firm (GetFirmList) — name only for one firm, dropdown for several
+          if (_firms.isNotEmpty) ...[
+            _buildFirmSelector(cs),
+            const SizedBox(height: 8),
+          ],
 
-          const SizedBox(height: 8),
-
-          // Show full address (Address1/Address2/Address3) when account selected
-          if (_selectedAccount != null) ...[
+          // Selected firm's address (Address1/2/3 + PinCode from GetFirmList)
+          if ((_selectedFirm?.address ?? '').isNotEmpty) ...[
             Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -636,28 +813,8 @@ class _StatementPageState extends State<StatementPage> {
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(color: Colors.grey[200]!),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Prefer the assembled `address` (Address1+2+3) if available
-                  if ((_selectedAccount!.address ?? '').trim().isNotEmpty)
-                    Text(_selectedAccount!.address!, style: const TextStyle(fontSize: 12, color: Colors.black87)),
-
-                  // Otherwise, show address2 and address3 separately if present
-                  if ((_selectedAccount!.address ?? '').trim().isEmpty) ...[
-                    if ((_selectedAccount!.address2 ?? '').trim().isNotEmpty)
-                      Text(_selectedAccount!.address2!, style: const TextStyle(fontSize: 12, color: Colors.black87)),
-                    if ((_selectedAccount!.address3 ?? '').trim().isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4.0),
-                        child: Text(_selectedAccount!.address3!, style: const TextStyle(fontSize: 12, color: Colors.black87)),
-                      ),
-                  ],
-
-                ],
-              ),
+              child: Text(_selectedFirm!.address, style: const TextStyle(fontSize: 12, color: Colors.black87)),
             ),
-
             const SizedBox(height: 8),
           ],
 
@@ -699,15 +856,17 @@ class _StatementPageState extends State<StatementPage> {
                   ),
                   child: DropdownButtonHideUnderline(
                     child: DropdownButton<String>(
-                      value: _selectedFilter,
+                      value: _filterNames.contains(_selectedFilter)
+                          ? _selectedFilter
+                          : DateRangeOption.allName,
                       icon: const Icon(Icons.calendar_today, size: 16, color: Colors.grey),
                       isDense: true,
                       style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.grey[800]),
-                      items: ['All', 'Today', 'This Week', 'This Month', 'This Year', 'Custom']
-                          .map((String value) {
+                      items: _filterNames.map((String value) {
                         return DropdownMenuItem<String>(
                           value: value,
-                          child: Text(value),
+                          // Display-only rename; the value stays 'All' for the filter logic.
+                          child: Text(value == DateRangeOption.allName ? 'Select Period' : value),
                         );
                       }).toList(),
                       onChanged: _applyQuickFilter,
@@ -1066,3 +1225,23 @@ class _StatementPageState extends State<StatementPage> {
   }
 }
 
+
+/// A firm returned by /GetFirmList.
+class _Firm {
+  final String code;
+  final String name;
+  final String address;
+  const _Firm({required this.code, required this.name, this.address = ''});
+
+  factory _Firm.fromJson(Map e) {
+    String s(String k) => (e[k] ?? '').toString().trim();
+    // Address1/2/3 joined; trailing commas trimmed so the join doesn't double them.
+    final lines = ['Address1', 'Address2', 'Address3']
+        .map((k) => s(k).replaceAll(RegExp(r'[,\s]+$'), ''))
+        .where((l) => l.isNotEmpty)
+        .toList();
+    final pin = s('PinCode');
+    if (pin.isNotEmpty && !lines.join(' ').contains(pin)) lines.add(pin);
+    return _Firm(code: s('Code'), name: s('Name'), address: lines.join(', '));
+  }
+}

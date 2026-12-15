@@ -149,6 +149,9 @@ class AuthService with ChangeNotifier {
 
   /// Handle 401 unauthorized by showing MPIN entry and refreshing token
   Future<bool> _handleUnauthorized() async {
+    // MPIN lock switched off in Settings → renew silently, never show MPIN.
+    if (_currentUser != null && !await isMpinEnabled()) return _refreshWithoutMpin();
+
     final navigator = appNavigatorKey.currentState;
     if (navigator == null || _currentUser == null) {
       debugPrint('[AuthService] Cannot handle 401: navigator or currentUser is null');
@@ -1306,8 +1309,70 @@ class AuthService with ChangeNotifier {
     }
   }
 
+  static const String _mpinEnabledKey = 'mpin_enabled';
+
+  /// Whether the MPIN lock screen is enabled (Settings switch). Defaults to
+  /// true so existing installs keep the current behaviour. Survives logout.
+  Future<bool> isMpinEnabled() async {
+    try {
+      return (await _storage.read(key: _mpinEnabledKey)) != 'false';
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> setMpinEnabled(bool enabled) async {
+    await _storage.write(key: _mpinEnabledKey, value: enabled ? 'true' : 'false');
+  }
+
+  Future<bool>? _silentRefresh;
+
+  /// Used when the MPIN lock is off and a token has expired (401): renew the
+  /// session with the refresh token instead of showing the MPIN screen.
+  /// Concurrent 401s share one refresh call. If the refresh token is rejected
+  /// too, or the account has moved to another device, the session is over,
+  /// so go back to the login screen.
+  Future<bool> _refreshWithoutMpin() {
+    return _silentRefresh ??= () async {
+      try {
+        final r = await refreshAccessToken();
+        if (r['success'] == true) {
+          // /refresh issues a token for whichever device the account is
+          // registered to. If that isn't this device, the user has logged in
+          // on another phone: end this session (as the MPIN check would).
+          await ensureDeviceInfo();
+          final tokenDevice = _jwtClaim(_accessToken, 'deviceId');
+          if (tokenDevice == null || _cachedDeviceId == null || tokenDevice == _cachedDeviceId) return true;
+          debugPrint('[AuthService] Account moved to another device ($tokenDevice), logging out');
+        } else {
+          debugPrint('[AuthService] MPIN disabled and token refresh failed (${r['message']}), logging out');
+        }
+        await logout();
+        appNavigatorKey.currentState?.popUntil((route) => route.isFirst);
+        return false;
+      } finally {
+        _silentRefresh = null;
+      }
+    }();
+  }
+
+  /// Read one claim from a JWT's payload, or null if it can't be decoded.
+  static String? _jwtClaim(String? jwt, String key) {
+    try {
+      final parts = jwt?.split('.');
+      if (parts == null || parts.length < 2) return null;
+      final payload = jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))));
+      return payload is Map ? payload[key]?.toString() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Show MPIN prompt (now pushes a full screen MPIN entry) and attempt to optionally refresh tokens. Returns true if validation (and optional refresh) succeeded.
   Future<bool> promptForMpinAndRefresh({required String mobile, String countryCode = '91', bool refreshOnSuccess = false}) async {
+    // Token-expiry path with the MPIN lock switched off → renew silently.
+    if (refreshOnSuccess && !await isMpinEnabled()) return _refreshWithoutMpin();
+
     final navigator = appNavigatorKey.currentState;
     if (navigator == null) return false;
 

@@ -473,6 +473,13 @@ class _AuthWrapperState extends State<AuthWrapper> with WidgetsBindingObserver {
       final authService = Provider.of<AuthService>(context, listen: false);
       if (!authService.isAuthenticated) return;
 
+      // MPIN lock switched off in Settings → never prompt.
+      if (!await authService.isMpinEnabled()) {
+        debugPrint('[AppLifecycle] MPIN disabled in settings, skipping MPIN prompt');
+        _appPausedAt = null;
+        return;
+      }
+
       // Check if app was paused for at least 30 seconds
       if (_appPausedAt != null) {
         final pausedDuration = DateTime.now().difference(_appPausedAt!);
@@ -527,7 +534,9 @@ class _AuthWrapperState extends State<AuthWrapper> with WidgetsBindingObserver {
         if (mobile.length > 10) mobile = mobile.substring(mobile.length - 10);
 
         // On app start, only validate MPIN; do not attempt refresh here.
-        final ok = await authService.promptForMpinAndRefresh(mobile: mobile, refreshOnSuccess: false);
+        // Skipped when the MPIN lock is switched off in Settings.
+        final mpinEnabled = await authService.isMpinEnabled();
+        final ok = !mpinEnabled || await authService.promptForMpinAndRefresh(mobile: mobile, refreshOnSuccess: false);
         if (!ok) {
           await authService.logout();
         } else {

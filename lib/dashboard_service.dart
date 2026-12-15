@@ -30,7 +30,8 @@ class DashboardService {
       },
       onError: (error, handler) async {
         // Handle 401 errors - token expired
-        if (error.response?.statusCode == 401) {
+        // Retry at most once, so a 401 on the retried request can't loop.
+        if (error.response?.statusCode == 401 && error.requestOptions.extra['retry'] != true) {
           try {
             // Try to get mobile from current user and normalize to last 10 digits
             String? mobile = authService.currentUser?.mobileNumber;
@@ -45,10 +46,19 @@ class DashboardService {
             if (ok) {
               // Retry the failed request with updated auth header
               final options = error.requestOptions;
+              options.extra['retry'] = true;
               options.headers['Authorization'] = authService.getAuthHeader();
-              // Perform retry
-              final clonedResponse = await _dio.fetch(options);
-              return handler.resolve(clonedResponse);
+              // Perform retry. The session is valid again at this point, so if
+              // the retry itself fails (e.g. the slow dashboard API times out),
+              // report that error instead of logging the user out.
+              try {
+                final clonedResponse = await _dio.fetch(options);
+                return handler.resolve(clonedResponse);
+              } on DioException catch (retryError) {
+                debugPrint('[DashboardService] Retry after token refresh failed: '
+                    '${retryError.type} ${retryError.response?.statusCode ?? ''} ${retryError.message ?? ''}');
+                return handler.next(retryError);
+              }
             } else {
               authService.logout();
             }

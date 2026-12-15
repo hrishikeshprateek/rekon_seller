@@ -16,6 +16,21 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  bool _mpinEnabled = true;
+
+  @override
+  void initState() {
+    super.initState();
+    Provider.of<AuthService>(context, listen: false).isMpinEnabled().then((v) {
+      if (mounted) setState(() => _mpinEnabled = v);
+    });
+  }
+
+  Future<void> _toggleMpin(bool value) async {
+    setState(() => _mpinEnabled = value);
+    await Provider.of<AuthService>(context, listen: false).setMpinEnabled(value);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -79,6 +94,13 @@ class _SettingsPageState extends State<SettingsPage> {
                       context: context,
                       builder: (ctx) => ChangePasswordDialog(authService: Provider.of<AuthService>(context, listen: false)),
                     ),
+                  ),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.lock_outline),
+                    title: const Text('Enable MPIN'),
+                    subtitle: const Text('Ask for MPIN when the app is opened'),
+                    value: _mpinEnabled,
+                    onChanged: _toggleMpin,
                   ),
                   ListTile(
                     leading: const Icon(Icons.pin_outlined),

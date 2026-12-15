@@ -30,6 +30,13 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
   int _pageNo = 1;
   bool _hasMore = true;
 
+  // True while a /getdeleveredbillList request is in flight. Scrolling must not
+  // start another one meanwhile, or the same page is fetched and appended twice.
+  bool _isFetching = false;
+  // Bumped by every reset (search, filter, refresh). A response that arrives
+  // after a newer reset belongs to the old list and is dropped.
+  int _loadGeneration = 0;
+
   // API Filters
   List<Map<String, dynamic>> _apiFilters = [];
   bool _sortByLocation = true;
@@ -59,7 +66,7 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
   void _onScroll() {
     if (_scrollController.position.pixels >=
         _scrollController.position.maxScrollExtent - 200 &&
-        !_isLoading &&
+        !_isFetching &&
         _hasMore) {
       _loadBills();
     }
@@ -111,6 +118,9 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
 
   // Load bills via API - only refreshes results container
   Future<void> _loadBillsViaAPI({bool reset = false}) async {
+    if (!reset && _isFetching) return;
+    final generation = reset ? ++_loadGeneration : _loadGeneration;
+    _isFetching = true;
     try {
       final auth = Provider.of<AuthService>(context, listen: false);
       final dio = auth.getDioClient();
@@ -148,7 +158,8 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
         'lSize': _pageSize,
         'laid': areaIds,
         'lrtid': routeIds,
-        'ldeliveryStatus': [1],
+        // Pending only, same as _loadBills — [1] returns already-delivered bills.
+        'ldeliveryStatus': [0],
         'lSearch': _searchQuery,
         'lExecuteTotalRows': 1,
       });
@@ -167,6 +178,8 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
 
       final response = await dio.post('/getdeleveredbillList',
           data: payload, options: Options(headers: headers));
+      // A newer search/filter/refresh started while this was loading.
+      if (generation != _loadGeneration) return;
 
       debugPrint('[DeliveryBook-API] ===== RAW RESPONSE =====');
       debugPrint('[DeliveryBook-API] Status Code: ${response.statusCode}');
@@ -247,7 +260,7 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
       // Only update the results container, NOT the header
       if (mounted) {
         setState(() {
-          _bills.addAll(newBills);
+          _addNewBills(newBills);
           _filteredBills = _bills;  // Show all API results
 
           _hasMore = newBills.length >= _pageSize;
@@ -258,6 +271,7 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
         });
       }
     } catch (e) {
+      if (generation != _loadGeneration) return;
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Search error: $e')),
@@ -265,11 +279,29 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
         setState(() => _isLoading = false);
       }
       debugPrint('[DeliveryBook-API] ❌ Error: $e');
+    } finally {
+      if (generation == _loadGeneration) _isFetching = false;
+    }
+  }
+
+  /// Appends only bills not already in the list (keyed on keyno, falling back
+  /// to billno), so a page that arrives twice can never show twice.
+  void _addNewBills(List<DeliveryBill> newBills) {
+    String keyOf(DeliveryBill b) =>
+        (b.keyno.isNotEmpty && b.keyno != 'NA') ? 'k:${b.keyno}' : 'b:${b.billno}';
+    final seen = _bills.map(keyOf).toSet();
+    for (final bill in newBills) {
+      if (seen.add(keyOf(bill))) _bills.add(bill);
     }
   }
 
   // --- API LOADING LOGIC ---
   Future<void> _loadBills({bool reset = false}) async {
+    // A page is already loading: don't request (and append) the same page again.
+    if (!reset && _isFetching) return;
+    final generation = reset ? ++_loadGeneration : _loadGeneration;
+    _isFetching = true;
+
     if (reset) {
       if (mounted) {
         setState(() {
@@ -337,6 +369,8 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
 
       final response = await dio.post('/getdeleveredbillList',
           data: payload, options: Options(headers: headers));
+      // A newer search/filter/refresh started while this was loading.
+      if (generation != _loadGeneration) return;
 
       debugPrint('[DeliveryBook] ===== RAW RESPONSE =====');
       debugPrint('[DeliveryBook] Status Code: ${response.statusCode}');
@@ -444,7 +478,7 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
       if (mounted) {
         setState(() {
           debugPrint('[DeliveryBook] Adding ${newBills.length} bills to _bills (current size: ${_bills.length})');
-          _bills.addAll(newBills);
+          _addNewBills(newBills);
           debugPrint('[DeliveryBook] _bills size after add: ${_bills.length}');
 
           // SORTING
@@ -477,6 +511,7 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
       }
     } catch (e) {
       debugPrint('[DeliveryBook] ❌ ERROR in _loadBills: $e');
+      if (generation != _loadGeneration) return;
       if (mounted) {
         setState(() => _isLoading = false);
         if (_bills.isEmpty) {
@@ -484,6 +519,8 @@ class _DeliveryBookPageState extends State<DeliveryBookPage> {
               .showSnackBar(SnackBar(content: Text("Error: ${e.toString()}")));
         }
       }
+    } finally {
+      if (generation == _loadGeneration) _isFetching = false;
     }
   }
 
